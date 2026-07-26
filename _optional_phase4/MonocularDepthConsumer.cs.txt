@@ -1,0 +1,244 @@
+// ============================================================================
+// PHASE 4 — OPTIONAL. DO NOT ADD TO THE PROJECT YET.
+//
+// This file is saved as .cs.txt so Unity does NOT compile it. It requires the
+// Unity Sentis package (com.unity.sentis on 2022.3, or com.unity.ai.inference
+// on Unity 6) plus the Depth Anything V2 Small ONNX model.
+//
+// TO ENABLE (later):
+//   1. Install Sentis via Package Manager → + → Install package by name →
+//      com.unity.sentis   (Unity 2022.3)   OR   com.unity.ai.inference (Unity 6)
+//   2. Download the model:
+//      https://huggingface.co/onnx-community/depth-anything-v2-small
+//      Save model.onnx → rename to depth_anything_v2_small.onnx → Assets/Models/
+//   3. Rename this file from MonocularDepthConsumer.cs.txt to
+//      MonocularDepthConsumer.cs (remove the .txt).
+//   4. IMPORTANT — this file still reads frames via AR Foundation's
+//      ARCameraManager, which DOES NOT EXIST on XREAL One Pro. Before
+//      enabling, rework the frame-acquisition path to reuse the YUV frames
+//      from RGBCameraConsumer (XREALRGBCameraTexture) instead — e.g. have
+//      RGBCameraConsumer expose its converted RGB buffer, or share a frame
+//      queue. Then attach to CaptureSystem and assign the model asset.
+//
+// NOTE: The Sentis API changed across versions. This targets Sentis 2.x.
+// On older/newer Sentis you may need to adjust: Worker/IWorker construction,
+// TextureConverter.ToTensor signature, and the tensor readback calls.
+// ============================================================================
+
+using UnityEngine;
+using UnityEngine.XR.ARFoundation;
+using UnityEngine.XR.ARSubsystems;
+using Unity.Sentis;
+using Unity.Collections;
+
+/// <summary>
+/// Runs Depth Anything V2 Small (24.8M params, ViT-S) on XREAL Eye RGB frames to
+/// produce per-pixel RELATIVE depth maps. Software substitute for ML2's ToF sensor.
+///
+/// RATE: EMPIRICAL 10-20fps on Snapdragon 8 Gen 3 GPU via Sentis. Qualcomm AI Hub
+///       benchmarks ~15ms/inference. CPU fallback: ~3-5fps. Model + hardware
+///       dependent — NOT an XREAL spec.
+///
+/// Model I/O:
+///   Input:  (1, 3, 518, 518) RGB normalized (ImageNet mean/std, usually baked in)
+///   Output: (1, 518, 518) relative depth (higher = farther)
+///
+/// Binary format (NEW):
+///   Header: "DEPTHEST" (8 bytes) + version (int32) = 1 + width (int32) + height (int32)
+///   Per-frame:
+///     frame_index (uint32) + unity_time (float32) + timestamp_ns (int64)
+///     pose: pos(3f) + rot(4f)
+///     intrinsics: fx, fy, cx, cy (4f)
+///     min_depth (float32) + max_depth (float32)
+///     depth_data (float32[width × height], row-major)
+/// </summary>
+public class MonocularDepthConsumer : MonoBehaviour
+{
+    [Header("Model")]
+    [Tooltip("Drag depth_anything_v2_small.onnx here")]
+    public ModelAsset modelAsset;
+
+    [Header("Settings")]
+    public int inferenceWidth = 518;
+    public int inferenceHeight = 518;
+    // EMPIRICAL: Adreno 750 on S24 → ~10-20fps. Lower if it starves other consumers.
+    public int targetFps = 15;
+    public BackendType backend = BackendType.GPUCompute;
+
+    [Header("References")]
+    public ARCameraManager cameraManager;
+
+    private BinaryFileWriter _writer;
+    private uint _frameIndex;
+
+    private Model _model;
+    private Worker _worker;
+    private bool _inferenceRunning;
+    private bool _modelLoaded;
+
+    private Texture2D _inputTexture;
+    private float[] _depthOutput;
+
+    private Vector3 _capturedPosition;
+    private Quaternion _capturedRotation;
+    private float _capturedFx, _capturedFy, _capturedCx, _capturedCy;
+    private float _capturedUnityTime;
+    private long _capturedTimestampNs;
+
+    private float _nextInferenceTime;
+    private float _inferenceInterval;
+
+    private const int FORMAT_VERSION = 1;
+
+    private void Start()
+    {
+        _inferenceInterval = 1f / targetFps;
+
+        if (cameraManager == null)
+            cameraManager = FindObjectOfType<ARCameraManager>();
+
+        if (modelAsset != null)
+        {
+            _model = ModelLoader.Load(modelAsset);
+            _worker = new Worker(_model, backend);
+            _modelLoaded = true;
+            Debug.Log($"[MonoDepth] Model loaded, backend={backend}");
+        }
+        else
+        {
+            Debug.LogError("[MonoDepth] No model asset assigned!");
+        }
+
+        _inputTexture = new Texture2D(inferenceWidth, inferenceHeight, TextureFormat.RGB24, false);
+        _depthOutput = new float[inferenceWidth * inferenceHeight];
+    }
+
+    public void OnRecordingStarted()
+    {
+        if (!_modelLoaded) { Debug.LogWarning("[MonoDepth] Model not loaded — skipping"); return; }
+
+        _writer = new BinaryFileWriter("depthest", flushInterval: 30);
+        _frameIndex = 0;
+        _nextInferenceTime = 0f;
+
+        _writer.WriteMagic("DEPTHEST");
+        _writer.WriteInt32(FORMAT_VERSION);
+        _writer.WriteInt32(inferenceWidth);
+        _writer.WriteInt32(inferenceHeight);
+
+        Debug.Log("[MonoDepth] Recording started");
+    }
+
+    public void OnRecordingStopped()
+    {
+        _writer?.Dispose();
+        _writer = null;
+    }
+
+    public void OnFlushRequested() => _writer?.Flush();
+
+    private void Update()
+    {
+        if (_writer == null || !_writer.IsOpen) return;
+        if (!_modelLoaded) return;
+        if (!CaptureManager.Instance.isRecording) return;
+        if (_inferenceRunning) return;
+        if (Time.time < _nextInferenceTime) return;
+
+        _nextInferenceTime = Time.time + _inferenceInterval;
+
+        if (cameraManager == null) return;
+        if (!cameraManager.TryAcquireLatestCpuImage(out XRCpuImage image)) return;
+
+        try
+        {
+            CaptureCurrentPose();
+
+            var conversionParams = new XRCpuImage.ConversionParams
+            {
+                inputRect = new RectInt(0, 0, image.width, image.height),
+                outputDimensions = new Vector2Int(inferenceWidth, inferenceHeight),
+                outputFormat = TextureFormat.RGB24,
+                transformation = XRCpuImage.Transformation.None
+            };
+
+            int dataSize = image.GetConvertedDataSize(conversionParams);
+            var buffer = new NativeArray<byte>(dataSize, Allocator.Temp);
+            image.Convert(conversionParams, buffer);
+
+            _inputTexture.LoadRawTextureData(buffer);
+            _inputTexture.Apply();
+            buffer.Dispose();
+
+            RunInference();
+        }
+        finally
+        {
+            image.Dispose();
+        }
+    }
+
+    private void CaptureCurrentPose()
+    {
+        var headDevice = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.Head);
+        headDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out _capturedPosition);
+        headDevice.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out _capturedRotation);
+
+        if (cameraManager.TryGetIntrinsics(out XRCameraIntrinsics intrinsics))
+        {
+            _capturedFx = intrinsics.focalLength.x;
+            _capturedFy = intrinsics.focalLength.y;
+            _capturedCx = intrinsics.principalPoint.x;
+            _capturedCy = intrinsics.principalPoint.y;
+        }
+
+        _capturedUnityTime = Time.time;
+        _capturedTimestampNs = BinaryFileWriter.GetTimestampNs();
+    }
+
+    private void RunInference()
+    {
+        _inferenceRunning = true;
+
+        using var inputTensor = TextureConverter.ToTensor(_inputTexture, inferenceWidth, inferenceHeight, 3);
+        _worker.Schedule(inputTensor);
+
+        var outputTensor = _worker.PeekOutput() as Tensor<float>;
+        outputTensor.ReadbackAndClone().CopyTo(_depthOutput);
+
+        WriteDepthFrame();
+        _inferenceRunning = false;
+    }
+
+    private void WriteDepthFrame()
+    {
+        float minDepth = float.MaxValue, maxDepth = float.MinValue;
+        for (int i = 0; i < _depthOutput.Length; i++)
+        {
+            if (_depthOutput[i] < minDepth) minDepth = _depthOutput[i];
+            if (_depthOutput[i] > maxDepth) maxDepth = _depthOutput[i];
+        }
+
+        _writer.WriteSamplePreamble(_frameIndex, _capturedUnityTime, _capturedTimestampNs);
+        _writer.WriteVector3(_capturedPosition);
+        _writer.WriteQuaternion(_capturedRotation);
+        _writer.WriteFloat(_capturedFx);
+        _writer.WriteFloat(_capturedFy);
+        _writer.WriteFloat(_capturedCx);
+        _writer.WriteFloat(_capturedCy);
+        _writer.WriteFloat(minDepth);
+        _writer.WriteFloat(maxDepth);
+
+        for (int i = 0; i < _depthOutput.Length; i++)
+            _writer.WriteFloat(_depthOutput[i]);
+
+        _writer.ConditionalFlush();
+        _frameIndex++;
+    }
+
+    private void OnDestroy()
+    {
+        _worker?.Dispose();
+        if (_inputTexture != null) Destroy(_inputTexture);
+    }
+}

@@ -1,0 +1,142 @@
+// ============================================================================
+// ON HOLD — NOT SUPPORTED ON XREAL ONE PRO. DO NOT ADD TO Assets/.
+//
+// The official XREAL device support matrix (docs.xreal.com/XREALDevices/
+// Compatibility) gates Hand Tracking, Depth Mesh, Image Tracking, Plane
+// Tracking and Spatial Anchors to the Air 2 Ultra. On One Series (+ Eye) the
+// only SDK features are 6DoF head tracking and the RGB camera. This consumer
+// has NO data source on One Pro and its required packages (AR Foundation /
+// XR Hands) are not part of the One Pro project setup.
+//
+// Kept as .cs.txt so Unity never compiles it. Revisit if:
+//  - hand tracking: the offline MediaPipe-on-recorded-RGB substitute is adopted
+//    (that runs on the laptop, not here), or a future SDK adds support
+//  - depth mesh: superseded by MonocularDepthConsumer (Phase 4)
+//  - the project is ever run on an Air 2 Ultra
+// ============================================================================
+
+using UnityEngine;
+using UnityEngine.XR.Hands;
+using System.Collections.Generic;
+
+/// <summary>
+/// Captures hand tracking data from XREAL SDK via Unity XR Hands subsystem.
+/// 26 joints per hand (OpenXR standard, CONFIRMED: SDK 3.0+ changelog), each with position + rotation.
+///
+/// RATE: NOT PUBLISHED by XREAL. XRHandSubsystem.updatedHands fires per-frame,
+///       so effective rate = app frame rate. Hand tracking runs on Snapdragon's
+///       DSP (SNPE), and empirically may drop to 30Hz under heavy GPU load.
+///       CaptureManager default: 60Hz (matches frame rate target).
+///
+/// Binary format (adapted from ML2 HANDTRK — different joint count):
+///   Header: "HANDTRK\0" (8 bytes) + version (int32) = 2 (v2 = 26-joint OpenXR layout)
+///   Per-sample:
+///     frame_index    (uint32)
+///     unity_time     (float32)
+///     timestamp_ns   (int64)
+///     --- Left hand ---  is_tracked (byte) + confidence (float32) + 26 joints × (pos 3f + rot 4f)
+///     --- Right hand --- same layout
+/// </summary>
+public class HandTrackingConsumer : MonoBehaviour
+{
+    private BinaryFileWriter _writer;
+    private uint _frameIndex;
+    private float _nextCaptureTime;
+    private float _captureInterval;
+    private XRHandSubsystem _handSubsystem;
+
+    private const int FORMAT_VERSION = 2; // v2 = OpenXR 26-joint layout
+
+    private void Start()
+    {
+        _captureInterval = 1f / CaptureManager.Instance.handTrackingHz;
+        FindHandSubsystem();
+    }
+
+    private void FindHandSubsystem()
+    {
+        var subsystems = new List<XRHandSubsystem>();
+        SubsystemManager.GetSubsystems(subsystems);
+        if (subsystems.Count > 0)
+        {
+            _handSubsystem = subsystems[0];
+            Debug.Log("[HandTracking] XRHandSubsystem found");
+        }
+        else
+        {
+            Debug.LogWarning("[HandTracking] XRHandSubsystem not found — will retry");
+        }
+    }
+
+    public void OnRecordingStarted()
+    {
+        _writer = new BinaryFileWriter("handtrack", flushInterval: 150);
+        _frameIndex = 0;
+        _nextCaptureTime = 0f;
+
+        _writer.WriteMagic("HANDTRK");
+        _writer.WriteInt32(FORMAT_VERSION);
+
+        Debug.Log("[HandTracking] Recording started");
+    }
+
+    public void OnRecordingStopped()
+    {
+        _writer?.Dispose();
+        _writer = null;
+        Debug.Log("[HandTracking] Recording stopped");
+    }
+
+    public void OnFlushRequested()
+    {
+        _writer?.Flush();
+    }
+
+    private void Update()
+    {
+        if (_writer == null || !_writer.IsOpen) return;
+        if (!CaptureManager.Instance.isRecording) return;
+        if (Time.time < _nextCaptureTime) return;
+
+        if (_handSubsystem == null)
+        {
+            FindHandSubsystem();
+            if (_handSubsystem == null) return;
+        }
+
+        _nextCaptureTime = Time.time + _captureInterval;
+
+        long timestampNs = BinaryFileWriter.GetTimestampNs();
+        _writer.WriteSamplePreamble(_frameIndex, Time.time, timestampNs);
+
+        WriteHand(_handSubsystem.leftHand);
+        WriteHand(_handSubsystem.rightHand);
+
+        _writer.ConditionalFlush();
+        _frameIndex++;
+    }
+
+    private void WriteHand(XRHand hand)
+    {
+        bool isTracked = hand.isTracked;
+        _writer.WriteBool(isTracked);
+        _writer.WriteFloat(isTracked ? 1.0f : 0.0f);
+
+        for (int i = XRHandJointID.BeginMarker.ToIndex(); i < XRHandJointID.EndMarker.ToIndex(); i++)
+        {
+            var jointID = XRHandJointIDUtility.FromIndex(i);
+            var joint = hand.GetJoint(jointID);
+
+            if (isTracked && joint.TryGetPose(out Pose pose))
+            {
+                _writer.WriteVector3(pose.position);
+                _writer.WriteQuaternion(pose.rotation);
+            }
+            else
+            {
+                _writer.WriteVector3(Vector3.zero);
+                _writer.WriteQuaternion(Quaternion.identity);
+            }
+        }
+    }
+}

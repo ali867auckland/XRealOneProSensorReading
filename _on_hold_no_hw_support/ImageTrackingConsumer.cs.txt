@@ -1,0 +1,121 @@
+// ============================================================================
+// ON HOLD — NOT SUPPORTED ON XREAL ONE PRO. DO NOT ADD TO Assets/.
+//
+// The official XREAL device support matrix (docs.xreal.com/XREALDevices/
+// Compatibility) gates Hand Tracking, Depth Mesh, Image Tracking, Plane
+// Tracking and Spatial Anchors to the Air 2 Ultra. On One Series (+ Eye) the
+// only SDK features are 6DoF head tracking and the RGB camera. This consumer
+// has NO data source on One Pro and its required packages (AR Foundation /
+// XR Hands) are not part of the One Pro project setup.
+//
+// Kept as .cs.txt so Unity never compiles it. Revisit if:
+//  - hand tracking: the offline MediaPipe-on-recorded-RGB substitute is adopted
+//    (that runs on the laptop, not here), or a future SDK adds support
+//  - depth mesh: superseded by MonocularDepthConsumer (Phase 4)
+//  - the project is ever run on an Air 2 Ultra
+// ============================================================================
+
+using UnityEngine;
+using UnityEngine.XR.ARFoundation;
+using UnityEngine.XR.ARSubsystems;
+
+/// <summary>
+/// Captures tracked image events from XREAL SDK via AR Foundation.
+///
+/// RATE: Event-driven. Fires when tracked images are added/updated/removed.
+///       Requires a pre-configured reference image library on the manager.
+///       Leave the manager's library empty (or disable this consumer) if unused.
+///
+/// Binary format (NEW):
+///   Header: "IMGTRACK" (8 bytes) + version (int32) = 1
+///   Per-event:
+///     frame_index (uint32) + unity_time (float32) + timestamp_ns (int64)
+///     event_type (byte: 0=added,1=updated,2=removed)
+///     tracking_state (byte: 0=none,1=limited,2=tracking)
+///     name_length (uint32) + name_bytes (utf8)
+///     pos(3f) + rot(4f) + extent_x/y (2f)
+/// </summary>
+public class ImageTrackingConsumer : MonoBehaviour
+{
+    [Header("References")]
+    public ARTrackedImageManager imageManager;
+
+    private BinaryFileWriter _writer;
+    private uint _frameIndex;
+
+    private const int FORMAT_VERSION = 1;
+
+    private void Start()
+    {
+        if (imageManager == null)
+            imageManager = FindObjectOfType<ARTrackedImageManager>();
+
+        if (imageManager != null)
+        {
+            imageManager.trackedImagesChanged += OnTrackedImagesChanged;
+            Debug.Log("[ImageTracking] ARTrackedImageManager found");
+        }
+        else
+        {
+            Debug.LogWarning("[ImageTracking] ARTrackedImageManager not found — disabled");
+        }
+    }
+
+    public void OnRecordingStarted()
+    {
+        _writer = new BinaryFileWriter("imagetrack", flushInterval: 50);
+        _frameIndex = 0;
+
+        _writer.WriteMagic("IMGTRACK");
+        _writer.WriteInt32(FORMAT_VERSION);
+
+        Debug.Log("[ImageTracking] Recording started");
+    }
+
+    public void OnRecordingStopped()
+    {
+        _writer?.Dispose();
+        _writer = null;
+    }
+
+    public void OnFlushRequested()
+    {
+        _writer?.Flush();
+    }
+
+    private void OnTrackedImagesChanged(ARTrackedImagesChangedEventArgs args)
+    {
+        if (_writer == null || !_writer.IsOpen) return;
+        if (!CaptureManager.Instance.isRecording) return;
+
+        foreach (var img in args.added)   WriteImageEvent(img, 0);
+        foreach (var img in args.updated) WriteImageEvent(img, 1);
+        foreach (var img in args.removed) WriteImageEvent(img, 2);
+    }
+
+    private void WriteImageEvent(ARTrackedImage img, byte eventType)
+    {
+        long timestampNs = BinaryFileWriter.GetTimestampNs();
+        _writer.WriteSamplePreamble(_frameIndex, Time.time, timestampNs);
+
+        _writer.WriteByte(eventType);
+
+        byte trackingState = 0;
+        if (img.trackingState == TrackingState.Limited) trackingState = 1;
+        else if (img.trackingState == TrackingState.Tracking) trackingState = 2;
+        _writer.WriteByte(trackingState);
+
+        string name = img.referenceImage.name ?? "unknown";
+        byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(name);
+        _writer.WriteUInt32((uint)nameBytes.Length);
+        _writer.WriteBytes(nameBytes);
+
+        _writer.WriteVector3(img.transform.position);
+        _writer.WriteQuaternion(img.transform.rotation);
+        _writer.WriteFloat(img.extents.x);
+        _writer.WriteFloat(img.extents.y);
+
+        _writer.ConditionalFlush();
+        _frameIndex++;
+    }
+}

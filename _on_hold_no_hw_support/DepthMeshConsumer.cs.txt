@@ -1,0 +1,154 @@
+// ============================================================================
+// ON HOLD — NOT SUPPORTED ON XREAL ONE PRO. DO NOT ADD TO Assets/.
+//
+// The official XREAL device support matrix (docs.xreal.com/XREALDevices/
+// Compatibility) gates Hand Tracking, Depth Mesh, Image Tracking, Plane
+// Tracking and Spatial Anchors to the Air 2 Ultra. On One Series (+ Eye) the
+// only SDK features are 6DoF head tracking and the RGB camera. This consumer
+// has NO data source on One Pro and its required packages (AR Foundation /
+// XR Hands) are not part of the One Pro project setup.
+//
+// Kept as .cs.txt so Unity never compiles it. Revisit if:
+//  - hand tracking: the offline MediaPipe-on-recorded-RGB substitute is adopted
+//    (that runs on the laptop, not here), or a future SDK adds support
+//  - depth mesh: superseded by MonocularDepthConsumer (Phase 4)
+//  - the project is ever run on an Air 2 Ultra
+// ============================================================================
+
+using UnityEngine;
+using UnityEngine.XR.ARFoundation;
+using System.Collections.Generic;
+
+/// <summary>
+/// Captures depth mesh data from XREAL SDK's meshing system via AR Foundation.
+/// This is the primary 3D/depth data source — replaces ML2's ToF depth camera.
+///
+/// RATE: NOT PUBLISHED. XREAL SDK exposes "Meshing Submit Rate" as configurable
+///       but documents no default value. Mesh updates are event-driven via
+///       ARMeshManager.meshesChanged — the actual update cadence depends on
+///       user movement and scene complexity. CaptureManager default: 10Hz
+///       (snapshot rate of current mesh state, NOT the mesh update rate itself).
+///
+/// Binary format (NEW — no ML2 equivalent):
+///   Header: "DEPTHMSH" (8 bytes) + version (int32) = 1
+///   Per-frame:
+///     frame_index (uint32) + unity_time (float32) + timestamp_ns (int64)
+///     block_count (uint32)
+///     For each block:
+///       block_id (int32) + semantic_label (byte)
+///       vertex_count (uint32) + vertices (n×3 float32)
+///       normal_count (uint32) + normals (n×3 float32)
+///       triangle_count (uint32) + triangles (n×int32)
+/// </summary>
+public class DepthMeshConsumer : MonoBehaviour
+{
+    [Header("References")]
+    [Tooltip("Assign the ARMeshManager (must be a child of XR Origin)")]
+    public ARMeshManager meshManager;
+
+    private BinaryFileWriter _writer;
+    private uint _frameIndex;
+    private float _nextCaptureTime;
+    private float _captureInterval;
+
+    private const int FORMAT_VERSION = 1;
+
+    private void Start()
+    {
+        _captureInterval = 1f / CaptureManager.Instance.depthMeshHz;
+
+        if (meshManager == null)
+            meshManager = FindObjectOfType<ARMeshManager>();
+
+        if (meshManager != null)
+            Debug.Log("[DepthMesh] ARMeshManager found");
+        else
+            Debug.LogWarning("[DepthMesh] ARMeshManager not found — depth mesh capture disabled");
+    }
+
+    public void OnRecordingStarted()
+    {
+        _writer = new BinaryFileWriter("depthmesh", flushInterval: 30);
+        _frameIndex = 0;
+        _nextCaptureTime = 0f;
+
+        _writer.WriteMagic("DEPTHMSH");
+        _writer.WriteInt32(FORMAT_VERSION);
+
+        Debug.Log("[DepthMesh] Recording started");
+    }
+
+    public void OnRecordingStopped()
+    {
+        _writer?.Dispose();
+        _writer = null;
+        Debug.Log("[DepthMesh] Recording stopped");
+    }
+
+    public void OnFlushRequested()
+    {
+        _writer?.Flush();
+    }
+
+    private void Update()
+    {
+        if (_writer == null || !_writer.IsOpen) return;
+        if (!CaptureManager.Instance.isRecording) return;
+        if (meshManager == null) return;
+        if (Time.time < _nextCaptureTime) return;
+
+        _nextCaptureTime = Time.time + _captureInterval;
+
+        var meshFilters = meshManager.meshes;
+        if (meshFilters == null || meshFilters.Count == 0) return;
+
+        long timestampNs = BinaryFileWriter.GetTimestampNs();
+        _writer.WriteSamplePreamble(_frameIndex, Time.time, timestampNs);
+        _writer.WriteUInt32((uint)meshFilters.Count);
+
+        foreach (var mf in meshFilters)
+        {
+            if (mf == null || mf.sharedMesh == null) continue;
+
+            Mesh mesh = mf.sharedMesh;
+            Transform t = mf.transform;
+
+            _writer.WriteInt32(mf.GetInstanceID());
+            _writer.WriteByte(GetSemanticLabel(mf));
+
+            Vector3[] vertices = mesh.vertices;
+            _writer.WriteUInt32((uint)vertices.Length);
+            for (int i = 0; i < vertices.Length; i++)
+                _writer.WriteVector3(t.TransformPoint(vertices[i]));
+
+            Vector3[] normals = mesh.normals;
+            _writer.WriteUInt32((uint)normals.Length);
+            for (int i = 0; i < normals.Length; i++)
+                _writer.WriteVector3(t.TransformDirection(normals[i]));
+
+            int[] triangles = mesh.triangles;
+            _writer.WriteUInt32((uint)triangles.Length);
+            for (int i = 0; i < triangles.Length; i++)
+                _writer.WriteInt32(triangles[i]);
+        }
+
+        _writer.ConditionalFlush();
+        _frameIndex++;
+    }
+
+    /// <summary>
+    /// Semantic label mapping (NRMeshingVertexSemanticLabel):
+    ///   0=Background, 1=Wall, 4=Floor, 5=Ceiling, 10=Door, 11=Table
+    /// Adapt based on actual XREAL SDK version / mesh classification.
+    /// </summary>
+    private byte GetSemanticLabel(MeshFilter mf)
+    {
+        string name = mf.gameObject.name.ToLower();
+        if (name.Contains("wall")) return 1;
+        if (name.Contains("floor")) return 4;
+        if (name.Contains("ceiling")) return 5;
+        if (name.Contains("table")) return 11;
+        if (name.Contains("door")) return 10;
+        return 0;
+    }
+}

@@ -31,16 +31,20 @@ Not available on One Pro, confirmed: hardware ToF/depth, eye tracking (no eye ca
 
 | # | Stream | Source | Rate | Binary format | Reader |
 |---|---|---|---|---|---|
-| 1 | Head pose 6DoF | Unity XR plugin (XREAL loader) — timeline driver | Update() rate | `HEADPOSE` v3 (ML2-compatible) | reuse ml2 |
-| 2 | RGB camera | `XREALRGBCameraTexture` (SDK class) | SDK-determined | `RGBPOSE` v4 (ML2-compatible) | reuse ml2 |
-| 3 | Glasses IMU | Unofficial TCP `169.254.2.1:52998` | ~1 kHz | `IMURAW` v3 (ML2-compatible) | reuse ml2 |
-| 4 | Audio | Glasses mics (4×) via Android audio input, or phone mic fallback | 48 kHz PCM | `MLAUDCAP` (ML2-compatible) | reuse ml2 |
+| 1 | Head pose 6DoF | Unity XR plugin (XREAL loader) — timeline driver | Update() rate | `HEADPOSE` v1 (XREAL) | `python_readers/xreal_headpose_reader.py` |
+| 2 | RGB camera | `XREALRGBCameraTexture` (SDK class), JPEG-compressed | 15 fps target (SDK delivery undocumented) | `RGBPOSE` v10 (JPEG) | `python_readers/xreal_rgb_reader.py` |
+| 3 | Glasses IMU | Unofficial TCP `169.254.2.1:52998` | ~1 kHz (full rate written) | `IMURAW` v1 | `python_readers/xreal_imu_reader.py` |
+| 4 | Audio | Glasses mics (4×) via Android audio input, or phone mic fallback | 48 kHz PCM mono | `MLAUDCAP` v1 | `python_readers/xreal_audio_reader.py` |
 | 5 | HLTO biometrics | BLE advertisements, Python on laptop | ~1 Hz effective | `HLTODATA` (unchanged) | reuse ml2 |
 
 Deferred:
 
-| 6 | Phone IMU | Android Sensor API, native C++ `.so` (reused from ML2, needs rebuild for plain Android NDK) | 200 Hz | `IMURAW` v3 | reuse ml2 |
+| 6 | Phone IMU | Android Sensor API, native C++ `.so` (reused from ML2, plain Android NDK build) | 200 Hz | `IMURAW` v1 (same as glasses) | `python_readers/xreal_imu_reader.py` |
 | 7 | Monocular depth | Unity Sentis + Depth Anything V2 Small, per-pixel relative depth from RGB (Phase 4) — **now the only depth source in the project, candidate for promotion** | TBD | `DEPTHEST` (new) | to write |
+
+NOTE: the XREAL formats follow the same 8-byte-magic convention as ML2 but are
+NOT byte-identical to the ML2 files (different versions/payloads) — dedicated
+readers live in `python_readers/` and are verified by `python_readers/selftest.py`.
 
 Deferred / on hold (no hardware support; decision pending after first successful capture session):
 
@@ -112,13 +116,15 @@ Changes from ML2:
 
 Convention unchanged (8-byte magic + int32 version + config, then per-sample: frame u32 + unityTime f32 + timestampNs i64 + payload; all little-endian).
 
-ML2-compatible (readers reused unchanged): `HEADPOSE` v3, `RGBPOSE` v4, `IMURAW` v3 (glasses IMU and phone IMU as separate files), `MLAUDCAP`, `HLTODATA`.
+XREAL formats (readers in `python_readers/`, layouts documented in each consumer's header comment): `HEADPOSE` v1 (60-byte samples), `RGBPOSE` v10 (JPEG payload + head pose + device timestamp), `IMURAW` v1 (79-byte samples; glasses and phone IMU share the layout, different clock domains in the ts fields), `MLAUDCAP` v1 (chunked 16-bit PCM). `HLTODATA` unchanged (ML2 reader works).
 
-New formats — Python readers still to write: `DEPTHEST` (monocular depth, Phase 4). `DEPTHMSH`, `HANDTRK` v2, `IMGTRACK` are **on hold** with their consumers; `HANDTRK` v2 revives if the MediaPipe substitute is adopted (written by the laptop tool, not the headset app).
+Clock model (three domains): (1) session stopwatch clock — every per-sample preamble `timestamp_ns`; anchored to unix wall-clock by the `unix_start_ms` + `timestamp_ns_at_start` pair in `sync_*.txt` (captured at the same instant in CaptureManager.StartRecording) — use this for ALL cross-stream sync; (2) sensor-native clocks (glasses device ns, Android boottime ns, XREAL RGB `GetTimeStamp()`) — extra per-sample fields, intra-stream analysis only; (3) laptop unix clock (HLTO), aligned via `sync_*.txt` as on ML2.
+
+Still to write: `DEPTHEST` reader (monocular depth, Phase 4). `DEPTHMSH`, `HANDTRK` v2, `IMGTRACK` are **on hold** with their consumers (in `_on_hold_no_hw_support/`); `HANDTRK` v2 revives if the MediaPipe substitute is adopted (written by the laptop tool, not the headset app).
 
 ## Reused unchanged from ML2
 
-Python readers (`ml2_*_reader.py` for the five compatible formats), both Rerun visualizers (dynamic blueprint already handles missing sensors), `organize_sessions.py`, `match_hlto_sessions.py`, `ml2_labeller.py`, `hlto_advert_capture.py`, coordinate transform helpers (Unity left-handed Y-up → CV right-handed conversion applies identically — XREAL uses Unity conventions).
+HLTO capture (`hlto_advert_capture.py`) and its reader, `organize_sessions.py`, `match_hlto_sessions.py`, `ml2_labeller.py`, coordinate transform helpers (Unity left-handed Y-up → CV right-handed conversion applies identically — XREAL uses Unity conventions). The Rerun visualizers are reusable in structure (dynamic blueprint, timestamp matching) but need their loaders pointed at the new `python_readers/xreal_*` classes instead of the `ml2_*` ones.
 
 ## Risk register
 
